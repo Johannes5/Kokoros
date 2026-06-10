@@ -150,9 +150,71 @@ impl TTSKoko {
     ) -> Result<Option<(Vec<f32>, Vec<WordAlignment>)>, Box<dyn std::error::Error>> {
         let chunks = self.split_text_into_chunks(txt, 500, lan);
 
-        let start_chunk_num = chunk_number_start.unwrap_or(0);
-
         let debug_prefix = format_debug_prefix(request_id, instance_id);
+
+        // The chunker splits by CHARACTERS, but the model's limit is TOKENS.
+        // Phoneme-dense text blows the ratio — espeak expands a long numeral
+        // like "80,658,175,...,000,000" into hundreds of number words, so a
+        // 300-char chunk can exceed 510 tokens. Refine by token count: split
+        // oversized chunks at word boundaries until each fits. (Truncating
+        // instead made the model render audible garbage.)
+        const MAX_MODEL_TOKENS: usize = 510;
+        let chunk_token_count = |text: &str| -> usize {
+            let ph = {
+                let _guard = ESPEAK_MUTEX.lock().unwrap();
+                text_to_phonemes(text, lan, None, true, false)
+                    .unwrap_or_default()
+                    .join("")
+            };
+            tokenize(&ph).len()
+        };
+        let mut refined: Vec<String> = Vec::new();
+        let mut queue: std::collections::VecDeque<String> = chunks.into_iter().collect();
+        while let Some(chunk) = queue.pop_front() {
+            if chunk_token_count(&chunk) <= MAX_MODEL_TOKENS {
+                refined.push(chunk);
+                continue;
+            }
+            let words: Vec<&str> = chunk.split_whitespace().collect();
+            let (head, tail) = if words.len() >= 2 {
+                let mid = words.len() / 2;
+                (words[..mid].join(" "), words[mid..].join(" "))
+            } else {
+                // A single oversized "word" — e.g. a 60+-digit comma-separated
+                // numeral that espeak expands into hundreds of number words.
+                // Split it at the comma nearest the middle (or mid-char as a
+                // last resort): two smaller numbers read wrong but render
+                // cleanly, unlike a truncated token stream.
+                let chars: Vec<char> = chunk.chars().collect();
+                if chars.len() < 8 {
+                    refined.push(chunk);
+                    continue;
+                }
+                let mid = chars.len() / 2;
+                let split_at = (0..chars.len())
+                    .filter(|&i| chars[i] == ',')
+                    .min_by_key(|&i| i.abs_diff(mid))
+                    .map(|i| i + 1)
+                    .unwrap_or(mid);
+                (
+                    chars[..split_at].iter().collect::<String>(),
+                    chars[split_at..].iter().collect::<String>(),
+                )
+            };
+            tracing::warn!(
+                "{} chunk over the {}-token model limit; splitting ({} + {} chars)",
+                debug_prefix,
+                MAX_MODEL_TOKENS,
+                head.len(),
+                tail.len()
+            );
+            // Preserve order: tail first, then head, so head is popped next.
+            queue.push_front(tail);
+            queue.push_front(head);
+        }
+        let chunks = refined;
+
+        let start_chunk_num = chunk_number_start.unwrap_or(0);
 
         let process_one_chunk = |chunk: &str,
                                  chunk_num: usize|
