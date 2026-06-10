@@ -218,9 +218,6 @@ impl TTSKoko {
                 // Model durations are in frames (hop=600 @ 24 kHz) ⇒ 40 frames/sec.
                 let frames_per_sec: f32 = 40.0;
 
-                // Guard speed to avoid division by zero; timestamps should reflect the final render timeline.
-                let speed_safe = if speed > 1e-6 { speed } else { 1.0 };
-
                 // Include initial "silence tokens" time into the local time cursor. You already shift the
                 // durations index by `index_offset = 1 + silence_count`; here we also advance the cursor by
                 // the skipped frames so the first word starts at the actual audio time.
@@ -234,45 +231,17 @@ impl TTSKoko {
                     }
                 }
 
-                // Punctuation pause table in seconds (tune as needed). We scale by 1/speed so faster speech shortens pauses.
-                let punct_pause_s = |label: &str| -> f32 {
-                    match label {
-                        "." | "!" | "?" => 0.300, // 300 ms
-                        "," => 0.150,             // 150 ms
-                        ";" | ":" => 0.200,
-                        _ => 0.0,
-                    }
-                };
-
+                // Every item (words AND punctuation) carries a real token span, so
+                // the cursor advances by the model's actual durations — including
+                // the true rendered pause at punctuation. The old fixed-pause
+                // guess (300ms per '.') drifted every later timestamp; sentence
+                // seeks audibly landed in the previous sentence's last word.
                 for (word, start, end) in word_map {
                     let adj_start = start + index_offset;
                     let adj_end = end + index_offset;
 
-                    // Punctuation items are separate in word_map with zero token span; account for pause.
-                    let is_punct = word.len() == 1 && ".,!?:;!?".contains(word.as_str());
-                    if is_punct {
-                        // Scale pauses by 1/speed so timestamps match rendered audio when speech rate changes.
-                        let pause_s = punct_pause_s(&word) / speed_safe;
-                        let pause_frames = pause_s * frames_per_sec;
-                        let start_sec = chunk_time_cursor_frames / frames_per_sec;
-                        let end_sec = (chunk_time_cursor_frames + pause_frames) / frames_per_sec;
-                        alignments.push(WordAlignment {
-                            word: word.clone(),
-                            start_sec,
-                            end_sec,
-                        });
-                        chunk_time_cursor_frames += pause_frames;
-                        continue;
-                    }
-
-                    // Normal word span: sum its frame durations and advance the cursor.
                     if adj_start < adj_end && adj_end <= durations.len() {
                         let word_frames: f32 = durations[adj_start..adj_end].iter().sum();
-
-                        // If your ONNX `durations` do NOT already include speed scaling, uncomment this line:
-                        // word_frames /= speed_safe;
-                        // (Leave it commented if the model already produces speed‑scaled durations.)
-
                         let start_sec = chunk_time_cursor_frames / frames_per_sec;
                         let end_sec = (chunk_time_cursor_frames + word_frames) / frames_per_sec;
                         alignments.push(WordAlignment {
@@ -281,6 +250,16 @@ impl TTSKoko {
                             end_sec,
                         });
                         chunk_time_cursor_frames += word_frames;
+                    } else {
+                        // Zero-width item (e.g. punctuation whose share rounded to
+                        // zero tokens): keep a marker row so downstream sentence
+                        // detection still sees the punctuation token.
+                        let t = chunk_time_cursor_frames / frames_per_sec;
+                        alignments.push(WordAlignment {
+                            word,
+                            start_sec: t,
+                            end_sec: t,
+                        });
                     }
                 }
 
@@ -440,7 +419,13 @@ impl TTSKoko {
         let mut per_item_is_punct: Vec<bool> = Vec::with_capacity(items.len());
         for it in &items {
             if it.len() == 1 && ".,!?:;".contains(it.chars().next().unwrap()) {
-                per_item_token_counts.push(0);
+                // Punctuation IS a real token in the full-phrase sequence and the
+                // model renders a real pause for it. Give it its ~1-token share so
+                // its span carries the TRUE pause duration. (It used to get a
+                // zero-width span plus a fixed 300ms guess, which drifted every
+                // timestamp after it — audible as sentence-seeks landing in the
+                // previous sentence's last word.)
+                per_item_token_counts.push(1);
                 per_item_is_punct.push(true);
             } else {
                 let ph = {
@@ -497,15 +482,12 @@ impl TTSKoko {
         let mut cursor = 0usize;
         for (idx, item) in items.iter().enumerate() {
             let cnt = adjusted_counts.get(idx).copied().unwrap_or(0);
-            if per_item_is_punct[idx] {
-                // Zero-length marker at current cursor
-                word_map.push((item.clone(), cursor, cursor));
-            } else {
-                let start_idx = cursor;
-                let end_idx = cursor.saturating_add(cnt);
-                word_map.push((item.clone(), start_idx, end_idx));
-                cursor = end_idx;
-            }
+            // Punctuation and words alike get contiguous spans; a punctuation
+            // span's duration is the model's actual rendered pause.
+            let start_idx = cursor;
+            let end_idx = cursor.saturating_add(cnt);
+            word_map.push((item.clone(), start_idx, end_idx));
+            cursor = end_idx;
         }
 
         // If our mapping under-ran due to rounding issues, extend the last non-punct item to cover all tokens
