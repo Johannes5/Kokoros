@@ -167,12 +167,35 @@ impl TTSKoko {
                 matches!(model.strategy(), Some(ModelStrategy::Timestamped(_)))
             };
 
-            let (mut tokens, word_map) = if use_alignment {
+            let (mut tokens, mut word_map) = if use_alignment {
                 self.tokenize_with_alignment(chunk, lan)
             } else {
                 // Fast path for audio-only models: single eSpeak pass, no per-item calls
                 self.tokenize_full_no_alignment(chunk, lan)
             };
+
+            // Kokoro's style table is indexed by token count and holds 511
+            // entries (max 510 tokens). The ~500-char chunker USUALLY stays
+            // under that, but phoneme-dense text can exceed it — indexing the
+            // style table with the raw count then panics the worker thread
+            // ("len is 511 but the index is 642"). Clamp: drop the overflow
+            // tokens (the tail of one oversized chunk) instead of dying.
+            const MAX_MODEL_TOKENS: usize = 510;
+            if tokens.len() > MAX_MODEL_TOKENS {
+                tracing::warn!(
+                    "{} chunk produced {} tokens, over the {}-token model limit; truncating",
+                    debug_prefix,
+                    tokens.len(),
+                    MAX_MODEL_TOKENS
+                );
+                tokens.truncate(MAX_MODEL_TOKENS);
+                word_map.retain(|(_, s, _)| *s < MAX_MODEL_TOKENS);
+                for (_, _, e) in word_map.iter_mut() {
+                    if *e > MAX_MODEL_TOKENS {
+                        *e = MAX_MODEL_TOKENS;
+                    }
+                }
+            }
 
             // Log token count (helpful for debugging context limits)
             tracing::debug!(
